@@ -4,7 +4,7 @@
 
 <p align="center">
   <b>O caderno de receitas de café que cabe no bolso.</b><br>
-  Para V60, Melitta e prensa francesa. Gratuito, sem conta e funciona sem internet.
+  Para V60, Melitta, prensa francesa, AeroPress e espresso. Gratuito, sem conta e funciona sem internet.
 </p>
 
 <p align="center">
@@ -30,16 +30,19 @@
 ## ☕ O que dá para fazer
 
 **📖 Guardar suas receitas**
-Anote o café, o moedor, a moagem, a dose, quanto de água em cada despejo e o tempo. O app já vem com três receitas para você começar.
+Anote o café, o moedor, a moagem, a dose, quanto de água em cada despejo e o tempo. O app já vem com receitas prontas para você começar.
 
 **⏱️ Preparar com o app te guiando**
-Abra uma receita e toque em *Preparar*. O timer avisa a hora de cada despejo, quanto despejar e até quanto a balança deve chegar. O celular vibra quando chega a hora do próximo despejo.
+Abra uma receita e toque em *Bora passar*. Deixe o celular na bancada: ele avisa com voz, bipe e vibração alguns segundos antes de cada despejo, e diz até quanto a balança deve chegar. Você escolhe quais avisos quer. Se a água atrasou, *Segurar 10 s* empurra o resto da receita. O timer continua na notificação, mesmo com a tela apagada.
+
+**⚖️ Fazer mais ou menos café**
+Mude o *Café de hoje* na receita e todos os despejos são recalculados na mesma proporção. A receita guardada não muda.
 
 **💧 Preparar do seu jeito (preparo livre)**
-Toque em *Iniciar preparo* junto com o primeiro despejo e em *Novo despejo* a cada despejo seguinte. No final, é só dizer quantos gramas teve cada um. Se ficou bom, salve como receita.
+Toque em *Iniciar preparo* junto com o primeiro despejo e em *Novo despejo* a cada despejo seguinte. No final, copie os números que a balança marcou: o app faz a conta de cada despejo. Se ficou bom, salve como receita.
 
 **⭐ Lembrar de cada xícara**
-Todo preparo vai para o histórico com nota em estrelas, proporção, tempo e moagem. Gostou de um? Repita ou transforme em receita.
+Todo preparo vai para o histórico com nota em grãos, proporção, tempo e moagem. Gostou de um? Repita ou transforme em receita.
 
 **🧮 Calcular café e água na hora**
 Toque em *Calculadora* no topo da tela. Escolha a proporção (1:15, 1:16, 1:17, 1:2 do espresso ou a sua) e ajuste o café ou a água: o outro lado se calcula sozinho. O app também diz quanto chega à xícara e leva a dose direto para o preparo livre.
@@ -53,8 +56,11 @@ Ao salvar um preparo, escolha o grão e anote o que gostou e o que mudaria. Da p
 **🌱 Simples para quem está começando**
 As opções avançadas (temperatura, tempo-alvo, notas) ficam guardadas até você precisar delas.
 
+**🗂️ Cópia de segurança**
+Na aba *Diário*, toque em *Cópia* para guardar receitas, preparos, grãos e fotos em um arquivo, onde você quiser. Ao trocar de celular, traga a cópia: ela se junta ao que já está lá, sem apagar nada.
+
 **🔒 Seus dados são seus**
-Nada sai do seu celular, nem as fotos dos grãos. Não precisa criar conta nem estar conectado à internet.
+Nada sai do seu celular sem você pedir, nem as fotos dos grãos. Não precisa criar conta nem estar conectado à internet.
 
 ---
 
@@ -93,6 +99,7 @@ Kotlin, Jetpack Compose (Material 3), Room (SQLite local), Navigation Compose e 
 ```
 app/src/main/java/com/heitoranglada/coffeeapp/
 ├── domain/   # regras puras: métodos, despejos, formatação, passos do preparo guiado
+├── brewing/  # preparo em andamento fora da tela: timer, avisos (voz, bipe, vibração) e notificação
 ├── data/     # Room: entidades, DAOs, banco e repositório (+ receitas-modelo)
 │   └── journal/  # diário: grãos, anotações dos preparos e fotos (banco próprio, journal.db)
 └── ui/
@@ -101,6 +108,7 @@ app/src/main/java/com/heitoranglada/coffeeapp/
     ├── history/    # diário: preparos e grãos
     ├── journal/    # grãos (lista, detalhe, cadastro com fotos) e lembrete do próximo preparo
     ├── calculator/ # calculadora de proporção
+    ├── backup/     # cópia de segurança
     └── components/ # formulário, ícones, animações e componentes compartilhados
 ```
 

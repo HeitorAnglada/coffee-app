@@ -51,6 +51,8 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.heitoranglada.coffeeapp.data.Recipe
+import com.heitoranglada.coffeeapp.data.withDose
+import androidx.compose.runtime.saveable.rememberSaveable
 import com.heitoranglada.coffeeapp.domain.BrewMethod
 import com.heitoranglada.coffeeapp.domain.Pour
 import com.heitoranglada.coffeeapp.domain.cumulativeGramsAt
@@ -78,7 +80,7 @@ fun RecipeDetailScreen(
     recipeId: Long,
     onBack: () -> Unit,
     onEdit: (Long) -> Unit,
-    onBrew: (Long) -> Unit,
+    onBrew: (Long, Double?) -> Unit,
     vm: RecipeDetailViewModel = viewModel(
         key = "recipe-$recipeId",
         factory = repoViewModelFactory { RecipeDetailViewModel(it, recipeId) },
@@ -86,14 +88,17 @@ fun RecipeDetailScreen(
 ) {
     val recipe by vm.recipe.collectAsStateWithLifecycle()
     var confirmDelete by remember { mutableStateOf(false) }
-    val r = recipe
+    val original = recipe
+    /** Dose escolhida para hoje; null = a da receita. */
+    var dose by rememberSaveable { mutableStateOf<Double?>(null) }
 
-    if (r == null) {
+    if (original == null) {
         Box(Modifier.fillMaxSize().background(Bloom.Cream), contentAlignment = Alignment.Center) {
             Blob(Bloom.Terra, Modifier.size(110.dp), periodMs = 2000, wobble = 0.12f)
         }
         return
     }
+    val r = remember(original, dose) { original.withDose(dose) }
     val p = r.method.palette
     val scroll = rememberScrollState()
 
@@ -115,16 +120,15 @@ fun RecipeDetailScreen(
                     color = p.fg.copy(alpha = 0.75f),
                 )
                 Text(r.name, style = BloomType.display(46.sp, -0.035f), color = p.fg, modifier = Modifier.padding(top = 6.dp).enterCascade(1))
-                if (r.method.isEspresso) {
-                    DoseToYield(r.doseGrams, r.yieldGrams, p.fg, Modifier.padding(top = 18.dp).enterCascade(2))
-                }
-                PillFlow(Modifier.padding(top = 16.dp).enterCascade(2)) {
+                if ((original.doseGrams ?: 0.0) > 0) {
+                    DoseCard(original, r, { dose = it }, Modifier.padding(top = 16.dp).enterCascade(2))
+                } else PillFlow(Modifier.padding(top = 16.dp).enterCascade(2)) {
                     r.heroPills().forEach { Pill(it, p.chip, contentColor = p.fg) }
                 }
             }
             Sheet {
                 val gear = listOf(r.grinder, r.grindSetting).filter { it.isNotBlank() }.joinToString(" · ")
-                val showTemp = r.waterTempC != null && !r.method.isEspresso
+                val showTemp = r.waterTempC != null
                 if (gear.isNotBlank() || showTemp || r.preInfusionSeconds != null) {
                     PillFlow(Modifier.enterCascade(2)) {
                         if (gear.isNotBlank()) Pill(gear, Bloom.Sand)
@@ -133,7 +137,15 @@ fun RecipeDetailScreen(
                     }
                 }
                 if (r.method == BrewMethod.AEROPRESS) PositionCard(r.inverted, Modifier.enterCascade(3))
-                SectionTitle("Como fazer", Modifier.enterCascade(3))
+                Row(Modifier.fillMaxWidth().enterCascade(3), verticalAlignment = Alignment.Bottom) {
+                    SectionTitle("Como fazer", Modifier.weight(1f))
+                    if (r !== original) {
+                        Text("recalculado para ${r.doseGrams?.let(::formatGrams)}", style = BloomType.chip, color = Bloom.Muted, modifier = Modifier.padding(bottom = 3.dp))
+                    }
+                }
+                doseHint(original.doseGrams, r.doseGrams)?.let {
+                    Text(it, style = BloomType.bodySmall.copy(fontSize = 14.sp), color = Bloom.Ink, modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(Bloom.Mustard).padding(horizontal = 14.dp, vertical = 10.dp))
+                }
                 HowToSteps(r)
                 if (r.notes.isNotBlank()) {
                     SectionTitle("Notas", Modifier.enterCascade(8))
@@ -158,7 +170,7 @@ fun RecipeDetailScreen(
                 BrewMethod.AEROPRESS -> "Bora prensar"
                 else -> "Bora passar"
             },
-            { onBrew(r.id) },
+            { onBrew(r.id, dose) },
             Modifier.navigationBarsPadding().padding(start = 18.dp, end = 18.dp, top = 8.dp, bottom = 16.dp),
             leading = { Icon(Icons.Filled.PlayArrow, null, tint = if (p.isDark) p.accent else p.bg, modifier = Modifier.size(26.dp)) },
         )

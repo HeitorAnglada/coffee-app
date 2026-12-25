@@ -75,7 +75,8 @@ fun BrewDetailScreen(
     brewId: Long,
     onBack: () -> Unit,
     onSaveAsRecipe: (Long) -> Unit,
-    onBrewAgain: (Long) -> Unit,
+    /** Receita e dose deste preparo, para repetir igual. */
+    onBrewAgain: (Long, Double?) -> Unit,
     onOpenBean: (Long) -> Unit = {},
     vm: BrewDetailViewModel = viewModel(
         key = "brew-detail-$brewId",
@@ -182,7 +183,7 @@ fun BrewDetailScreen(
             if (r != null) {
                 BigPillButton(
                     "Passar de novo",
-                    { onBrewAgain(r.id) },
+                    { onBrewAgain(r.id, b.doseGrams.takeIf { it != r.doseGrams }) },
                     leading = { Icon(Icons.Filled.Replay, null, tint = if (p.isDark) p.accent else p.bg, modifier = Modifier.size(24.dp)) },
                 )
             }

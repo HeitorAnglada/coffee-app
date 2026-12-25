@@ -44,6 +44,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.FileUpload
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -88,6 +91,8 @@ fun HistoryScreen(
     onOpenBean: (Long) -> Unit = {},
     onNewBean: () -> Unit = {},
     startOnBeans: Boolean = false,
+    onOpenBackup: () -> Unit = {},
+    backupDue: Boolean = false,
     vm: HistoryViewModel = viewModel(factory = repoViewModelFactory { HistoryViewModel(it) }),
     beansVm: BeansViewModel = viewModel(factory = appViewModelFactory { BeansViewModel(it) }),
 ) {
@@ -104,7 +109,23 @@ fun HistoryScreen(
     ) {
         item(key = "header") {
             Column(Modifier.statusBarsPadding().padding(start = 22.dp, end = 22.dp, top = 26.dp, bottom = 6.dp)) {
-                Wordmark(Modifier.enterCascade(0))
+                Row(Modifier.fillMaxWidth().enterCascade(0), verticalAlignment = Alignment.CenterVertically) {
+                    Wordmark(Modifier.weight(1f))
+                    Row(
+                        Modifier
+                            .height(40.dp)
+                            .bouncyClick(onClickLabel = "Abrir cópia de segurança", onClick = onOpenBackup)
+                            .clip(RoundedCornerShape(50))
+                            .background(Bloom.Sand)
+                            .padding(horizontal = 14.dp)
+                            .semantics { role = Role.Button },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(Icons.Outlined.FileUpload, null, tint = Bloom.Ink, modifier = Modifier.size(18.dp))
+                        Text("Cópia", style = BloomType.chip.copy(fontSize = 14.sp), color = Bloom.Ink)
+                    }
+                }
                 Text(
                     buildAnnotatedString {
                         append("Seu ")
@@ -114,6 +135,21 @@ fun HistoryScreen(
                     color = Bloom.Ink,
                     modifier = Modifier.padding(top = 12.dp).enterCascade(1),
                 )
+                if (backupDue) {
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(top = 16.dp)
+                            .bouncyClick(pressedScale = 0.97f, onClickLabel = "Guardar uma cópia", onClick = onOpenBackup)
+                            .clip(RoundedCornerShape(22.dp))
+                            .background(Bloom.Mustard)
+                            .padding(horizontal = 18.dp, vertical = 14.dp)
+                            .semantics(mergeDescendants = true) { role = Role.Button },
+                    ) {
+                        Text("Faz um mês. Guardar uma cópia?", style = BloomType.display(17.sp, -0.01f), color = Bloom.Ink)
+                        Text("Assim seu diário não se perde se o celular quebrar.", style = BloomType.bodySmall, color = Bloom.Ink, modifier = Modifier.padding(top = 3.dp))
+                    }
+                }
                 JournalTabs(showBeans, { showBeans = it }, Modifier.padding(top = 16.dp).enterCascade(2))
                 AnimatedVisibility(!showBeans, enter = fadeIn() + expandVertically(), exit = fadeOut() + shrinkVertically()) {
                     WeekStrip(list.orEmpty(), Modifier.padding(top = 12.dp))

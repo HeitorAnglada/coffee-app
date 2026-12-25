@@ -3,7 +3,14 @@ package com.heitoranglada.coffeeapp
 import android.os.Looper
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import com.heitoranglada.coffeeapp.brewing.AlertSettings
+import com.heitoranglada.coffeeapp.ui.backup.BackupScreen
+import com.heitoranglada.coffeeapp.ui.brew.AlertsContent
 import com.github.takahirom.roborazzi.captureRoboImage
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -113,7 +120,7 @@ class ScreenshotTest {
     @Test
     fun a02_detalhe() {
         val id = recipeId(BrewMethod.V60)
-        show("02-detalhe-receita") { RecipeDetailScreen(id, {}, {}, {}) }
+        show("02-detalhe-receita") { RecipeDetailScreen(id, {}, {}, { _, _ -> }) }
     }
 
     @Test
@@ -169,10 +176,11 @@ class ScreenshotTest {
         val vm = freeBrewWithPours()
         vm.finish()
         waitUntil { vm.state.value.phase == BrewPhase.REVIEW }
+        vm.setScale(0, "45")
+        vm.setScale(1, "150")
         val form = vm.state.value.form
         vm.onFormChange(
             form.copy(
-                pours = form.pours.mapIndexed { i, p -> if (i < 2) p.copy(gramsText = listOf("45", "105")[i]) else p },
                 coffee = "Santa Inês",
                 doseText = "15",
                 grinder = "Comandante C40",
@@ -180,7 +188,7 @@ class ScreenshotTest {
                 rating = 4,
             ),
         )
-        show("08-salvar-preparo") { BrewScreen(0, null, {}, vm = vm) }
+        show("08-livre-balanca") { BrewScreen(0, null, {}, vm = vm) }
     }
 
     private fun savedBrews(): List<Long> = runBlocking {
@@ -204,7 +212,7 @@ class ScreenshotTest {
     @Test
     fun a10_preparo_salvo() {
         val id = savedBrews().first()
-        show("10-preparo-salvo") { BrewDetailScreen(id, {}, {}, {}) }
+        show("10-preparo-salvo") { BrewDetailScreen(id, {}, {}, { _, _ -> }) }
     }
 
     // ---- Calculadora e diário de grãos ----
@@ -282,8 +290,9 @@ class ScreenshotTest {
         idleMain(Duration.ofSeconds(3))
         vm.finish()
         waitUntil { vm.state.value.phase == BrewPhase.REVIEW }
-        val form = vm.state.value.form
-        vm.onFormChange(form.copy(pours = form.pours.mapIndexed { i, p -> p.copy(gramsText = listOf("45", "105", "100")[i]) }, rating = 4))
+        listOf("45", "150", "250").forEachIndexed(vm::setScale)
+        vm.continueToSave()
+        vm.onFormChange(vm.state.value.form.copy(rating = 4))
         vm.setLiked("Doçura de caramelo, corpo sedoso.")
         vm.setChange("Moer 2 cliques mais fino.")
         show("15-salvar-com-diario") { BrewScreen(0, null, {}, vm = vm) }
@@ -307,7 +316,7 @@ class ScreenshotTest {
     @Test
     fun a11_aeropress_detalhe() {
         val id = recipeNamed("AeroPress campeã")
-        show("11-aeropress-detalhe") { RecipeDetailScreen(id, {}, {}, {}) }
+        show("11-aeropress-detalhe") { RecipeDetailScreen(id, {}, {}, { _, _ -> }) }
     }
 
     @Test
@@ -336,7 +345,7 @@ class ScreenshotTest {
     @Test
     fun a14_espresso_detalhe() {
         val id = recipeId(BrewMethod.ESPRESSO)
-        show("14-espresso-detalhe") { RecipeDetailScreen(id, {}, {}, {}) }
+        show("14-espresso-detalhe") { RecipeDetailScreen(id, {}, {}, { _, _ -> }) }
     }
 
     @Test
@@ -377,5 +386,87 @@ class ScreenshotTest {
     private fun recipeNamed(name: String): Long = runBlocking {
         seeded()
         repo.observeRecipes().first().first { it.name == name }.id
+    }
+
+    // ---- Praticidade: dose, contagem, segurar, avisos, salvar rápido e cópia ----
+
+    private fun clickThenCapture(name: String, click: () -> Unit) {
+        click()
+        repeat(15) {
+            Thread.sleep(10)
+            idleMain()
+            rule.mainClock.advanceTimeBy(100)
+        }
+        rule.onRoot().captureRoboImage("build/outputs/roborazzi/$name.png")
+    }
+
+    @Test
+    fun c18_dose_ajustada() {
+        val id = recipeId(BrewMethod.V60)
+        show("18-dose-original") { RecipeDetailScreen(id, {}, {}, { _, _ -> }) }
+        clickThenCapture("18-dose-ajustada") {
+            repeat(8) {
+                rule.onNodeWithContentDescription("Mais café").performClick()
+                rule.mainClock.advanceTimeBy(100)
+            }
+        }
+    }
+
+    @Test
+    fun c19_contagem() {
+        val id = recipeId(BrewMethod.V60)
+        val vm = readyVm(id)
+        vm.start()
+        idleMain(Duration.ofSeconds(42))
+        show("19-contagem") { BrewScreen(id, {}, {}, vm = vm) }
+    }
+
+    @Test
+    fun c20_segurar() {
+        val id = recipeId(BrewMethod.V60)
+        val vm = readyVm(id)
+        vm.start()
+        idleMain(Duration.ofSeconds(50))
+        show("20-antes-de-segurar") { BrewScreen(id, {}, {}, vm = vm) }
+        clickThenCapture("20-segurar") { vm.hold() }
+    }
+
+    @Test
+    fun c21_avisos() {
+        show("21-avisos") {
+            Box(Modifier.fillMaxSize().background(Bloom.Cream)) {
+                AlertsContent(AlertSettings(), voiceAvailable = true, muted = false, onChange = {}, onDemo = {}, onClose = {})
+            }
+        }
+    }
+
+    @Test
+    fun c22_salvar_rapido() {
+        seedJournal()
+        val id = recipeId(BrewMethod.V60)
+        val vm = BrewViewModel(repo, id, app.journal, app.calculator, dose = 20.0)
+        waitUntil { !vm.state.value.loading && vm.state.value.beans.isNotEmpty() }
+        vm.start()
+        idleMain(Duration.ofSeconds(178))
+        vm.finish()
+        waitUntil { vm.state.value.phase == BrewPhase.REVIEW }
+        vm.onFormChange(vm.state.value.form.copy(rating = 4))
+        vm.setChange("Mais fino")
+        show("22-salvar-rapido") { BrewScreen(id, {}, {}, vm = vm) }
+        clickThenCapture("22-salvar-ajustar") {
+            rule.onNodeWithText("Ajustar").performScrollTo().performClick()
+        }
+    }
+
+    @Test
+    fun c23_copia() {
+        seedJournal()
+        show("23-copia") { BackupScreen({}) }
+    }
+
+    @Test
+    fun c24_diario_lembrete_copia() {
+        savedBrews()
+        show("24-diario-lembrete-copia") { HistoryScreen({}, backupDue = true) }
     }
 }

@@ -38,6 +38,16 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.heitoranglada.coffeeapp.CoffeeApplication
 import com.heitoranglada.coffeeapp.R
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.LaunchedEffect
+import androidx.core.content.ContextCompat
+import com.heitoranglada.coffeeapp.ui.backup.BackupScreen
+import kotlinx.coroutines.flow.first
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -60,14 +70,16 @@ private object Routes {
     const val HISTORY = "history"
     const val RECIPE_DETAIL = "recipe/{id}"
     const val RECIPE_EDIT = "recipe-edit?id={id}&fromBrew={fromBrew}"
-    const val GUIDED_BREW = "brew/{recipeId}"
+    const val GUIDED_BREW = "brew/{recipeId}?dose={dose}"
+    const val BACKUP = "backup"
     const val BREW_DETAIL = "history/{id}"
     const val BEAN_DETAIL = "bean/{id}"
     const val BEAN_EDIT = "bean-edit?id={id}&back={back}"
 
     fun recipeDetail(id: Long) = "recipe/$id"
     fun recipeEdit(id: Long = 0, fromBrew: Long = 0) = "recipe-edit?id=$id&fromBrew=$fromBrew"
-    fun guidedBrew(recipeId: Long) = "brew/$recipeId"
+    /** [dose] = dose escolhida só para este preparo; null = a da receita. */
+    fun guidedBrew(recipeId: Long, dose: Double? = null) = "brew/$recipeId" + dose?.let { "?dose=$it" }.orEmpty()
     fun brewDetail(id: Long) = "history/$id"
     fun beanDetail(id: Long) = "bean/$id"
 
@@ -122,6 +134,17 @@ fun CoffeeAppRoot() {
     val calc by app.calculator.state.collectAsStateWithLifecycle()
     val openCalculator = { showCalculator = true }
 
+    // App reaberto com um preparo em andamento (ou terminado e não salvo): volta direto para ele.
+    LaunchedEffect(Unit) {
+        val session = app.brewing.timer.session.value ?: return@LaunchedEffect
+        val route = nav.currentBackStackEntryFlow.first().destination.route
+        when {
+            route == Routes.GUIDED_BREW || route == Routes.FREE_BREW -> Unit
+            session.isGuided -> nav.navigate(Routes.guidedBrew(session.recipeId, session.dose))
+            else -> nav.switchTab(Routes.FREE_BREW)
+        }
+    }
+
     Box(Modifier.fillMaxSize().background(Bloom.Cream)) {
         NavHost(
             navController = nav,
@@ -141,6 +164,7 @@ fun CoffeeAppRoot() {
                 )
             }
             composable(Routes.FREE_BREW) {
+                AskNotificationsOnce()
                 BrewScreen(
                     recipeId = 0,
                     onBack = null,
@@ -150,8 +174,12 @@ fun CoffeeAppRoot() {
                     onNewBean = { nav.navigate(Routes.beanEdit(back = true)) },
                 )
             }
+            composable(Routes.BACKUP) { BackupScreen(onBack = { nav.popBackStack() }) }
             composable(Routes.HISTORY) {
+                val backupDue by app.backup.isDue.collectAsStateWithLifecycle(false)
                 HistoryScreen(
+                    onOpenBackup = { nav.navigate(Routes.BACKUP) },
+                    backupDue = backupDue,
                     onOpenBrew = { nav.navigate(Routes.brewDetail(it)) },
                     onOpenBean = { nav.navigate(Routes.beanDetail(it)) },
                     onNewBean = { nav.navigate(Routes.beanEdit()) },
@@ -165,7 +193,7 @@ fun CoffeeAppRoot() {
                     recipeId = entry.arguments?.getLong("id") ?: 0,
                     onBack = { nav.popBackStack() },
                     onEdit = { nav.navigate(Routes.recipeEdit(id = it)) },
-                    onBrew = { nav.navigate(Routes.guidedBrew(it)) },
+                    onBrew = { id, dose -> nav.navigate(Routes.guidedBrew(id, dose)) },
                 )
             }
             composable(
@@ -189,12 +217,17 @@ fun CoffeeAppRoot() {
             }
             composable(
                 Routes.GUIDED_BREW,
-                arguments = listOf(navArgument("recipeId") { type = NavType.LongType }),
+                arguments = listOf(
+                    navArgument("recipeId") { type = NavType.LongType },
+                    navArgument("dose") { type = NavType.StringType; nullable = true; defaultValue = null },
+                ),
             ) { entry ->
+                AskNotificationsOnce()
                 BrewScreen(
                     recipeId = entry.arguments?.getLong("recipeId") ?: 0,
                     onBack = { nav.popBackStack() },
                     onSaved = { brewId -> nav.openSavedBrew(brewId) },
+                    dose = entry.arguments?.getString("dose")?.toDoubleOrNull(),
                     onNewBean = { nav.navigate(Routes.beanEdit(back = true)) },
                 )
             }
@@ -206,7 +239,7 @@ fun CoffeeAppRoot() {
                     brewId = entry.arguments?.getLong("id") ?: 0,
                     onBack = { nav.popBackStack() },
                     onSaveAsRecipe = { nav.navigate(Routes.recipeEdit(fromBrew = it)) },
-                    onBrewAgain = { nav.navigate(Routes.guidedBrew(it)) },
+                    onBrewAgain = { id, dose -> nav.navigate(Routes.guidedBrew(id, dose)) },
                     onOpenBean = { nav.navigate(Routes.beanDetail(it)) },
                 )
             }
@@ -270,6 +303,22 @@ fun CoffeeAppRoot() {
                 onSelect = { nav.switchTab(it) },
                 onAdd = { nav.navigate(Routes.recipeEdit()) },
             )
+        }
+    }
+}
+
+/** Pede uma vez para mostrar notificações (Android 13+), antes de o timer começar. */
+@Composable
+private fun AskNotificationsOnce() {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+    val context = LocalContext.current
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
+    LaunchedEffect(Unit) {
+        val prefs = context.getSharedPreferences("coffee_prefs", Context.MODE_PRIVATE)
+        val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        if (!granted && !prefs.getBoolean("asked_notifications", false)) {
+            prefs.edit().putBoolean("asked_notifications", true).apply()
+            launcher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
     }
 }

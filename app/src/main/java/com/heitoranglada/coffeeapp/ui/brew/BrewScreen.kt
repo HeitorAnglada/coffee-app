@@ -33,6 +33,16 @@ import com.heitoranglada.coffeeapp.domain.formatShotSeconds
 import com.heitoranglada.coffeeapp.domain.shotSpeed
 import com.heitoranglada.coffeeapp.ui.components.doneLabel
 import com.heitoranglada.coffeeapp.ui.components.icon
+import com.heitoranglada.coffeeapp.CoffeeApplication
+import com.heitoranglada.coffeeapp.brewing.AlertSettings
+import com.heitoranglada.coffeeapp.domain.HOLD_SECONDS
+import com.heitoranglada.coffeeapp.domain.leadBefore
+import com.heitoranglada.coffeeapp.domain.prepareSpeech
+import com.heitoranglada.coffeeapp.ui.recipes.stepTitle
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.ui.platform.LocalContext
+import kotlinx.coroutines.delay
 import com.heitoranglada.coffeeapp.ui.components.shortPills
 import com.heitoranglada.coffeeapp.ui.components.windowMax
 import com.heitoranglada.coffeeapp.ui.components.windowMin
@@ -73,6 +83,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -121,7 +132,6 @@ import com.heitoranglada.coffeeapp.ui.components.MethodHero
 import com.heitoranglada.coffeeapp.ui.components.Pill
 import com.heitoranglada.coffeeapp.ui.components.PillField
 import com.heitoranglada.coffeeapp.ui.components.PillFlow
-import com.heitoranglada.coffeeapp.ui.components.PourEditor
 import com.heitoranglada.coffeeapp.ui.components.RollingText
 import com.heitoranglada.coffeeapp.ui.components.SectionTitle
 import com.heitoranglada.coffeeapp.ui.components.Sheet
@@ -142,8 +152,6 @@ import com.heitoranglada.coffeeapp.ui.recipes.pourHint
 import com.heitoranglada.coffeeapp.ui.appViewModelFactory
 import com.heitoranglada.coffeeapp.data.journal.BeanReminder
 import com.heitoranglada.coffeeapp.ui.journal.BeanPills
-import com.heitoranglada.coffeeapp.ui.journal.BeanTiles
-import com.heitoranglada.coffeeapp.ui.journal.DiaryFields
 import com.heitoranglada.coffeeapp.ui.journal.ReminderCard
 import com.heitoranglada.coffeeapp.ui.journal.ReminderStrip
 import com.heitoranglada.coffeeapp.ui.calculator.CalculatorPill
@@ -165,13 +173,25 @@ fun BrewScreen(
     onImmersive: (Boolean) -> Unit = {},
     onOpenCalculator: () -> Unit = {},
     onNewBean: () -> Unit = {},
+    dose: Double? = null,
     vm: BrewViewModel = viewModel(
         key = "brew-$recipeId",
-        factory = appViewModelFactory { BrewViewModel(it.repository, recipeId, it.journal, it.calculator) },
+        factory = appViewModelFactory { BrewViewModel(it.repository, recipeId, it.journal, it.calculator, it.brewing.timer, dose) },
     ),
 ) {
     val state by vm.state.collectAsStateWithLifecycle()
     var confirmDiscard by remember { mutableStateOf(false) }
+    var showAlerts by remember { mutableStateOf(false) }
+    val app = LocalContext.current.applicationContext as CoffeeApplication
+    val alerts by app.alerts.state.collectAsStateWithLifecycle()
+
+    // A voz do Android leva um instante para acordar: chama antes de a pessoa tocar em Começar.
+    if (recipeId != 0L) {
+        DisposableEffect(Unit) {
+            app.brewing.alerter.prepare()
+            onDispose { if (app.brewing.timer.session.value?.isRunning != true) app.brewing.alerter.release() }
+        }
+    }
 
     LaunchedEffect(state.savedBrewId) {
         state.savedBrewId?.let {
@@ -221,7 +241,7 @@ fun BrewScreen(
                         val recipe = state.recipe
                         val reminder = state.reminder.takeUnless { state.reminderDismissed }
                         if (recipe != null) {
-                            GuidedReady(recipe, onBack, vm::start, reminder, vm::dismissReminder)
+                            GuidedReady(recipe, onBack, vm::start, reminder, vm::dismissReminder, alerts) { showAlerts = true }
                         } else {
                             FreeReady(state, vm::selectMethod, vm::start, vm::selectBean, onOpenCalculator)
                         }
@@ -230,16 +250,22 @@ fun BrewScreen(
                         val recipe = state.recipe
                         when {
                             state.currentMethod.isEspresso -> EspressoRunning(state, vm) { confirmDiscard = true }
-                            recipe != null -> GuidedRunning(recipe, vm) { confirmDiscard = true }
+                            recipe != null -> GuidedRunning(recipe, state, vm, alerts, { showAlerts = true }) { confirmDiscard = true }
                             else -> FreeRunning(state, vm)
                         }
                     }
                     BrewPhase.REVIEW ->
-                        if (state.form.method.isEspresso) EspressoReview(state, vm) { confirmDiscard = true } else ReviewContent(state, vm, onNewBean) { confirmDiscard = true }
+                        when {
+                            state.form.method.isEspresso -> EspressoReview(state, vm) { confirmDiscard = true }
+                            state.reviewStep == ReviewStep.SCALE -> ScaleReview(state, vm) { confirmDiscard = true }
+                            else -> QuickReview(state, vm, onNewBean) { confirmDiscard = true }
+                        }
                 }
             }
         }
     }
+
+    if (showAlerts) AlertsSheet(app) { showAlerts = false }
 
     if (confirmDiscard) {
         BloomDialog(
@@ -285,6 +311,8 @@ private fun GuidedReady(
     onStart: () -> Unit,
     reminder: BeanReminder? = null,
     onDismissReminder: () -> Unit = {},
+    alerts: AlertSettings = AlertSettings(),
+    onOpenAlerts: () -> Unit = {},
 ) {
     val p = recipe.method.palette
     Column(
@@ -298,6 +326,8 @@ private fun GuidedReady(
             if (onBack != null) {
                 CircleIconButton(Icons.AutoMirrored.Filled.ArrowBack, "Voltar", onBack, background = Bloom.Cream.copy(alpha = 0.3f), contentColor = p.fg)
             }
+            Spacer(Modifier.weight(1f))
+            AlertsButton(alerts, onOpenAlerts)
         }
         Eyebrow(listOf(recipe.method.label, recipe.coffee).filter { it.isNotBlank() }.joinToString(" · "), Modifier.enterCascade(0), p.fg.copy(alpha = 0.75f))
         Text(recipe.name, style = BloomType.display(40.sp, -0.035f), color = p.fg, modifier = Modifier.padding(top = 4.dp).enterCascade(1))
@@ -424,7 +454,7 @@ private fun TimerBloom(
         }
         Blob(Bloom.Cream, Modifier.size(232.dp * scale), periodMs = 6000, wobble = 0.08f) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                RollingText(elapsedText, BloomType.display(88.sp, -0.04f), Bloom.Ink)
+                RollingText(elapsedText, BloomType.display(if (elapsedText.length <= 2) 108.sp else 88.sp, -0.04f), Bloom.Ink)
                 if (subtitle != null) Text(subtitle, style = BloomType.chip.copy(fontSize = 14.sp), color = Bloom.Ink)
             }
         }
@@ -444,31 +474,57 @@ private fun TimerBloom(
     }
 }
 
+/** Abre "Como eu te aviso?". O ícone mostra se há som ligado. */
+@Composable
+private fun AlertsButton(alerts: AlertSettings, onClick: () -> Unit) {
+    CircleIconButton(
+        if (alerts.anySound) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
+        "Como eu te aviso",
+        onClick,
+        background = if (alerts.anySound) Bloom.Ink else Bloom.Cream.copy(alpha = 0.3f),
+        contentColor = if (alerts.anySound) Bloom.Peach else Bloom.Ink,
+        size = 44.dp,
+    )
+}
+
 private data class Sticker(val eyebrow: String, val main: String, val sub: String?)
 
 @Composable
-private fun GuidedRunning(recipe: Recipe, vm: BrewViewModel, onExit: () -> Unit) {
+private fun GuidedRunning(
+    recipe: Recipe,
+    state: BrewUiState,
+    vm: BrewViewModel,
+    alerts: AlertSettings,
+    onOpenAlerts: () -> Unit,
+    onExit: () -> Unit,
+) {
     val elapsedMs by vm.elapsedMs.collectAsStateWithLifecycle()
     val elapsed = (elapsedMs / 1000).toInt()
     val p = recipe.method.palette
-    val pours = remember(recipe) { recipe.pours.sortedBy { it.startSeconds } }
+    val pours = state.steps
     val progress = guidedProgress(pours, elapsed)
-    val haptic = LocalHapticFeedback.current
-    val target = recipe.targetTimeSeconds
+    val target = state.targetSeconds
     val targetReached = target != null && elapsed >= target
     val totalWater = recipe.waterGrams
-
-    // Vibra quando chega a hora de um novo despejo.
-    LaunchedEffect(progress.currentIndex) {
-        if (progress.currentIndex >= 0) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-    }
 
     val current = progress.currentIndex
     val lastStart = pours.lastOrNull()?.startSeconds ?: 0
     val cur = pours.getOrNull(current)
     val isAero = recipe.method == BrewMethod.AEROPRESS
     val waterOrdinal = if (cur != null) pours.take(current + 1).count { it.kind == StepKind.POUR } else 0
+    // Contagem para a próxima etapa, junto com a voz e os bipes.
+    val upcoming = progress.nextIndex
+    val countdown = progress.secondsToNext?.takeIf { upcoming != null && current >= 0 && it <= leadBefore(pours, upcoming, alerts.leadSeconds) }
     val sticker = when {
+        countdown != null && upcoming != null -> {
+            val next = pours[upcoming]
+            val ordinal = pours.take(upcoming + 1).count { it.kind == StepKind.POUR }
+            Sticker(
+                "PREPARE-SE · " + if (isAero) "${upcoming + 1}ª ETAPA" else "${ordinal}º DESPEJO",
+                if (next.kind == StepKind.POUR) "Vem aí: ${formatGrams(next.grams)}" else "Vem aí: ${stepTitle(next).replaceFirstChar { it.lowercase() }}",
+                if (next.kind.addsWater) "até a balança marcar ${formatGrams(pours.cumulativeGramsAt(upcoming))}" else null,
+            )
+        }
         cur == null -> Sticker("PREPARE-SE", "Já vai começar", null)
         recipe.method == BrewMethod.FRENCH_PRESS && targetReached ->
             Sticker("HORA DE PRESSIONAR", "Pressione devagar", "Quebre a crosta antes e desça o êmbolo sem pressa.")
@@ -502,12 +558,13 @@ private fun GuidedRunning(recipe: Recipe, vm: BrewViewModel, onExit: () -> Unit)
             CircleIconButton(Icons.AutoMirrored.Filled.ArrowBack, "Sair do preparo", onExit, background = Bloom.Cream.copy(alpha = 0.3f), contentColor = p.fg)
             Text(recipe.name, style = BloomType.display(20.sp, -0.01f), color = p.fg, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
             StepDashes(pours.size, current, p.fg)
+            AlertsButton(alerts, onOpenAlerts)
         }
         Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
             val poured = if (current >= 0 && totalWater > 0) pours.cumulativeGramsAt(current) / totalWater else 0.0
             TimerBloom(
-                elapsedText = formatDuration(elapsed),
-                subtitle = target?.let { "de ${formatDuration(it)}" },
+                elapsedText = countdown?.toString() ?: formatDuration(elapsed),
+                subtitle = if (countdown != null) formatDuration(elapsed) + target?.let { " de ${formatDuration(it)}" }.orEmpty() else target?.let { "de ${formatDuration(it)}" },
                 fill = poured.toFloat(),
                 ringColor = p.fg,
                 outerLabel = if (totalWater > 0) formatGrams(totalWater) else null,
@@ -517,7 +574,7 @@ private fun GuidedRunning(recipe: Recipe, vm: BrewViewModel, onExit: () -> Unit)
         Box(
             Modifier
                 .fillMaxWidth()
-                .wiggle()
+                .wiggle(baseDegrees = -1.5f)
                 .clip(RoundedCornerShape(26.dp))
                 .background(Bloom.Ink)
                 .padding(horizontal = 20.dp, vertical = 18.dp),
@@ -549,7 +606,18 @@ private fun GuidedRunning(recipe: Recipe, vm: BrewViewModel, onExit: () -> Unit)
             target != null -> "Tempo-alvo atingido!"
             else -> "Último despejo. Finalize quando escorrer."
         }
-        Row(
+        // Na contagem, mostra a frase que a voz está dizendo; o adesivo já traz as gramas.
+        val spoken = if (countdown != null && upcoming != null && alerts.voice) prepareSpeech(pours, upcoming) else null
+        if (spoken != null) {
+            Row(
+                Modifier.fillMaxWidth().padding(top = 14.dp, bottom = 12.dp).clip(RoundedCornerShape(22.dp)).background(Bloom.Cream).padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(Icons.AutoMirrored.Filled.VolumeUp, null, tint = Bloom.Terra, modifier = Modifier.size(22.dp))
+                Text("“$spoken”", style = BloomType.body, color = Bloom.Ink)
+            }
+        } else Row(
             Modifier.fillMaxWidth().padding(top = 20.dp, bottom = 18.dp),
             horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically,
@@ -559,7 +627,37 @@ private fun GuidedRunning(recipe: Recipe, vm: BrewViewModel, onExit: () -> Unit)
             Spacer(Modifier.width(8.dp))
             Text(nextText, style = BloomType.chip.copy(fontSize = 14.sp), color = p.fg)
         }
-        BigPillButton("Finalizar preparo", vm::finish, background = Bloom.Cream, contentColor = Bloom.Ink, height = 62.dp)
+        // Depois de segurar, confirma por alguns segundos e deixa desfazer.
+        var heldNotice by remember { mutableStateOf(false) }
+        var seenHolds by remember { mutableIntStateOf(state.holds) }
+        LaunchedEffect(state.holds) {
+            heldNotice = state.holds > seenHolds
+            seenHolds = state.holds
+            if (heldNotice) {
+                delay(6_000)
+                heldNotice = false
+            }
+        }
+        AnimatedVisibility(heldNotice, enter = fadeIn() + expandVertically(), exit = fadeOut() + shrinkVertically()) {
+            Row(
+                Modifier.fillMaxWidth().padding(bottom = 12.dp).clip(RoundedCornerShape(26.dp)).background(if (p.bg == Bloom.Mustard) Bloom.Cream else Bloom.Mustard).padding(start = 18.dp, end = 5.dp, top = 5.dp, bottom = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Segurei ${state.holds * HOLD_SECONDS} s. O resto andou junto.", style = BloomType.chip.copy(fontSize = 14.sp), color = Bloom.Ink, modifier = Modifier.weight(1f))
+                Box(
+                    Modifier.height(46.dp).bouncyClick(onClickLabel = "Desfazer", onClick = vm::undoHold).clip(RoundedCornerShape(50)).background(Bloom.Ink).padding(horizontal = 16.dp),
+                    contentAlignment = Alignment.Center,
+                ) { Text("Desfazer", style = BloomType.chip.copy(fontSize = 14.sp), color = Bloom.Cream) }
+            }
+        }
+        // Só dá para segurar o que ainda não aconteceu.
+        val canHold = next != null || (target != null && !targetReached)
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            AnimatedVisibility(canHold, Modifier.weight(1f)) {
+                BigPillButton("Segurar 10 s", vm::hold, background = Bloom.Cream.copy(alpha = 0.32f), contentColor = p.fg, height = 62.dp)
+            }
+            BigPillButton("Finalizar", vm::finish, Modifier.weight(1f), background = Bloom.Cream, contentColor = Bloom.Ink, height = 62.dp)
+        }
     }
 }
 
@@ -764,118 +862,6 @@ private fun FreeRunning(state: BrewUiState, vm: BrewViewModel) {
     }
 }
 
-@Composable
-private fun ReviewContent(state: BrewUiState, vm: BrewViewModel, onNewBean: () -> Unit, onDiscard: () -> Unit) {
-    val coffees by vm.coffees.collectAsStateWithLifecycle()
-    val grinders by vm.grinders.collectAsStateWithLifecycle()
-    val form = state.form
-    val onChange = vm::onFormChange
-    val p = form.method.palette
-    val scroll = rememberScrollState()
-
-    Column(
-        Modifier
-            .fillMaxSize()
-            .imePadding()
-            .verticalScroll(scroll),
-    ) {
-        MethodHero(
-            form.method,
-            scroll = scroll,
-            bottomPadding = 48.dp,
-            topBar = {
-                val n = if (form.method == BrewMethod.AEROPRESS) form.pours.size else form.pours.count { it.kind.addsWater }
-                val what = if (form.method == BrewMethod.AEROPRESS) "etapa" else "despejo"
-                Eyebrow("${form.method.label} · $n $what${if (n == 1) "" else "s"}", color = p.fg.copy(alpha = 0.75f))
-            },
-        ) {
-            Row(verticalAlignment = Alignment.Bottom, modifier = Modifier.enterCascade(0)) {
-                Text(formatDuration(state.totalSeconds), style = BloomType.display(76.sp, -0.04f), color = p.fg)
-                Text("  Boa!", style = BloomType.display(26.sp, -0.02f), color = p.fg, modifier = Modifier.padding(bottom = 10.dp).popIn(300))
-            }
-        }
-        Sheet {
-            SectionTitle(if (form.method == BrewMethod.AEROPRESS) "Como foram as etapas?" else "Quanto foi cada despejo?", Modifier.enterCascade(1))
-            if (!state.isGuided) {
-                Text("Os tempos já estão marcados. Falta só dizer os gramas.", style = BloomType.bodySmall, color = Bloom.Body)
-            }
-            PourEditor(
-                form.pours,
-                { onChange(form.copy(pours = it)) },
-                highlightEmpty = true,
-                stepKinds = if (form.method == BrewMethod.AEROPRESS) StepKind.entries else listOf(StepKind.POUR),
-            )
-            val water = form.waterGrams
-            Text(
-                listOfNotNull(
-                    "${formatGrams(water)} no total",
-                    formatRatio(form.dose, water)?.let { "proporção $it" },
-                ).joinToString(" · "),
-                style = BloomType.chip.copy(fontSize = 14.sp),
-                color = Bloom.Ink,
-                modifier = Modifier.align(Alignment.End),
-            )
-
-            SectionTitle("Café e moagem")
-            if (!state.isGuided) Text("Já preenchi com o último preparo.", style = BloomType.bodySmall, color = Bloom.Muted)
-            if (state.beans.isNotEmpty()) {
-                Text("Qual café?", style = BloomType.label, color = Bloom.Muted)
-                BeanTiles(state.beans, state.selectedBeanId, vm::selectReviewBean, onNewBean)
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                PillField(form.coffee, { onChange(form.copy(coffee = it)) }, Modifier.weight(1.5f), label = "Café", placeholder = "Qual café?")
-                PillField(form.doseText, { onChange(form.copy(doseText = it)) }, Modifier.weight(1f), label = "Dose", placeholder = "15", suffix = "g", keyboardType = KeyboardType.Decimal)
-            }
-            SuggestionRow(form.coffee, coffees) { onChange(form.copy(coffee = it)) }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                PillField(form.grinder, { onChange(form.copy(grinder = it)) }, Modifier.weight(1.4f), label = "Moedor", placeholder = "Moedor")
-                PillField(form.grindSetting, { onChange(form.copy(grindSetting = it)) }, Modifier.weight(1f), label = "Moagem", placeholder = "24 cliques")
-            }
-            SuggestionRow(form.grinder, grinders) { onChange(form.copy(grinder = it)) }
-
-            SectionTitle("Como ficou?")
-            BeanRating(form.rating, { onChange(form.copy(rating = it)) })
-
-            DiaryFields(state.liked, state.change, vm::setLiked, vm::setChange, state.selectedBean?.name, form.coffee)
-
-            ExpandableCard("Mais opções", "temperatura, tempo total e outras notas") {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    PillField(form.waterTempText, { onChange(form.copy(waterTempText = it)) }, Modifier.weight(1f), label = "Temperatura", placeholder = "93", suffix = "°C", keyboardType = KeyboardType.Number)
-                    PillField(form.timeText, { onChange(form.copy(timeText = it)) }, Modifier.weight(1f), label = "Tempo total", placeholder = "3:00")
-                }
-                PillField(form.notes, { onChange(form.copy(notes = it)) }, label = "Notas", placeholder = "Sabor, acidez, doçura, o que mudar…", singleLine = false)
-            }
-
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(24.dp))
-                    .background(Bloom.Mustard)
-                    .padding(horizontal = 18.dp, vertical = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        if (state.isGuided) "Salvar como nova receita" else "Virar receita também",
-                        style = BloomType.display(18.sp, -0.01f),
-                        color = Bloom.Ink,
-                        modifier = Modifier.weight(1f),
-                    )
-                    BloomSwitch(state.saveAsRecipe, vm::setSaveAsRecipe)
-                }
-                AnimatedVisibility(state.saveAsRecipe, enter = fadeIn() + expandVertically(), exit = fadeOut() + shrinkVertically()) {
-                    PillField(form.name, { onChange(form.copy(name = it)) }, placeholder = "Nome da receita")
-                }
-            }
-
-            ErrorSticker(state.errors)
-            BigPillButton("Salvar no histórico", vm::save)
-            TextAction("Descartar", onDiscard, Modifier.align(Alignment.CenterHorizontally), color = Bloom.Muted)
-            Spacer(Modifier.navigationBarsPadding().height(16.dp))
-        }
-    }
-}
-
 /** Mostrador do shot: a janela-alvo acesa no anel e o ponteiro do tempo correndo por cima. */
 @Composable
 private fun ShotDial(seconds: Double, windowMin: Int, windowMax: Int, modifier: Modifier = Modifier) {
@@ -962,7 +948,7 @@ private fun EspressoRunning(state: BrewUiState, vm: BrewViewModel, onExit: () ->
     val wMax = recipe?.windowMax ?: EspressoWindows.DEFAULT_MAX
     val haptic = LocalHapticFeedback.current
     val inWindow = seconds >= wMin && seconds <= wMax
-    LaunchedEffect(inWindow) { if (inWindow) haptic.performHapticFeedback(HapticFeedbackType.LongPress) }
+    LaunchedEffect(inWindow) { if (inWindow && !state.isGuided) haptic.performHapticFeedback(HapticFeedbackType.LongPress) }
 
     Column(
         Modifier

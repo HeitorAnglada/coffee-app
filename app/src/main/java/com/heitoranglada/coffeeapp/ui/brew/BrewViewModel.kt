@@ -1,6 +1,12 @@
 package com.heitoranglada.coffeeapp.ui.brew
 
 import android.os.SystemClock
+import com.heitoranglada.coffeeapp.brewing.BrewSession
+import com.heitoranglada.coffeeapp.brewing.BrewTimer
+import com.heitoranglada.coffeeapp.data.withDose
+import com.heitoranglada.coffeeapp.domain.gramsFromScale
+import com.heitoranglada.coffeeapp.domain.parseDecimal
+import com.heitoranglada.coffeeapp.domain.scaleFromGrams
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.heitoranglada.coffeeapp.data.Brew
@@ -34,6 +40,9 @@ import kotlinx.coroutines.launch
 
 enum class BrewPhase { READY, RUNNING, REVIEW }
 
+/** Depois do preparo livre: primeiro os números da balança, depois a nota. Os outros vão direto para a nota. */
+enum class ReviewStep { SCALE, SAVE }
+
 data class BrewUiState(
     val loading: Boolean = true,
     val phase: BrewPhase = BrewPhase.READY,
@@ -48,6 +57,16 @@ data class BrewUiState(
     /** Espresso: shots de hoje com o mesmo método, do mais antigo ao mais novo (calibragem). */
     val todayShots: List<Brew> = emptyList(),
     val totalSeconds: Int = 0,
+    /** Etapas e tempo-alvo do preparo guiado, já com os "Segurar 10 s". */
+    val steps: List<Pour> = emptyList(),
+    val targetSeconds: Int? = null,
+    /** Quantas vezes a pessoa segurou a receita neste preparo. */
+    val holds: Int = 0,
+    val reviewStep: ReviewStep = ReviewStep.SAVE,
+    /** O que a balança marcava no fim de cada despejo, como a pessoa digitou. */
+    val scaleTexts: List<String> = emptyList(),
+    /** false = a pessoa prefere digitar cada despejo separado. */
+    val byScale: Boolean = true,
     val form: CoffeeForm = CoffeeForm(),
     val saveAsRecipe: Boolean = false,
     val errors: List<String> = emptyList(),
@@ -81,6 +100,9 @@ class BrewViewModel(
     private val recipeId: Long,
     private val journal: JournalRepository? = null,
     private val calc: CalculatorStore? = null,
+    private val timer: BrewTimer = BrewTimer(SystemClock::elapsedRealtime),
+    /** Dose escolhida para a receita (null = a da receita). */
+    private val dose: Double? = null,
 ) : ViewModel() {
 
     private val _state = MutableStateFlow(BrewUiState())
@@ -93,16 +115,18 @@ class BrewViewModel(
     val coffees = repo.observeCoffees().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
     val grinders = repo.observeGrinders().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
-    private var startedAt = 0L
+    /** O preparo desta tela no [timer] (que pode estar com outro, começado antes). */
+    private var sessionId: Long? = null
     private var tickJob: Job? = null
 
     init {
         viewModelScope.launch {
-            val recipe = if (recipeId != 0L) repo.getRecipe(recipeId) else null
+            val recipe = if (recipeId != 0L) repo.getRecipe(recipeId)?.withDose(dose) else null
             val lastMethod = repo.getLatestBrew()?.method
             _state.update {
                 it.copy(loading = false, recipe = recipe, method = recipe?.method ?: lastMethod ?: BrewMethod.V60)
             }
+            watchTimer()
             // Café da receita (guiado) ou do último preparo (livre): já vem escolhido, com o lembrete.
             val j = journal ?: return@launch
             val coffee = recipe?.coffee ?: repo.getLatestBrew()?.coffee.orEmpty()
@@ -168,26 +192,69 @@ class BrewViewModel(
         calc?.clearPlan()
     }
 
-    private val elapsedSeconds: Int get() = (_elapsedMs.value / 1000).toInt()
-
     fun selectMethod(method: BrewMethod) = _state.update { it.copy(method = method) }
 
+    /** Segue o preparo no timer, que continua fora da tela e pode ser controlado pela notificação. */
+    private fun watchTimer() {
+        viewModelScope.launch {
+            timer.session.collect { session ->
+                if (session == null) return@collect
+                // Voltou a um preparo já em andamento (o app foi fechado e reaberto).
+                if (sessionId == null && _state.value.phase == BrewPhase.READY && session.recipeId == recipeId && session.dose == dose) {
+                    sessionId = session.startedAt
+                    _state.update { it.copy(phase = BrewPhase.RUNNING, method = session.method) }
+                    tick()
+                }
+                if (session.startedAt != sessionId) return@collect
+                _state.update {
+                    it.copy(steps = session.steps, targetSeconds = session.targetSeconds, holds = session.holds.size, marks = session.marks)
+                }
+                if (!session.isRunning && _state.value.phase == BrewPhase.RUNNING) review(session)
+            }
+        }
+    }
+
     fun start() {
-        startedAt = SystemClock.elapsedRealtime()
+        val s = _state.value
+        val recipe = s.recipe
+        val method = s.currentMethod
+        val session = timer.start(
+            BrewSession(
+                startedAt = 0,
+                recipeId = recipeId,
+                dose = dose,
+                title = recipe?.name ?: "Preparo livre",
+                method = method,
+                steps = recipe?.pours.orEmpty().sortedBy { it.startSeconds },
+                targetSeconds = recipe?.targetTimeSeconds,
+                yieldGrams = recipe?.yieldGrams,
+                windowMin = if (method.isEspresso) recipe?.windowMin else null,
+                windowMax = if (method.isEspresso) recipe?.windowMax else null,
+                // No preparo livre, o primeiro despejo começa junto com o timer (no espresso não há despejos).
+                marks = if (s.isGuided || method.isEspresso) emptyList() else listOf(Pour(0, 0.0)),
+            ),
+        )
+        sessionId = session.startedAt
         _elapsedMs.value = 0
         _state.update {
             it.copy(
                 phase = BrewPhase.RUNNING,
-                // No preparo livre, o primeiro despejo começa junto com o timer (no espresso não há despejos).
-                marks = if (it.isGuided || it.currentMethod.isEspresso) emptyList() else listOf(Pour(0, 0.0)),
+                steps = session.steps,
+                targetSeconds = session.targetSeconds,
+                holds = 0,
+                marks = session.marks,
                 savedBrewId = null,
                 errors = emptyList(),
             )
         }
+        tick()
+    }
+
+    private fun tick() {
         tickJob?.cancel()
         tickJob = viewModelScope.launch {
             while (isActive) {
-                _elapsedMs.value = SystemClock.elapsedRealtime() - startedAt
+                _elapsedMs.value = timer.elapsedMs()
                 delay(100)
             }
         }
@@ -198,24 +265,43 @@ class BrewViewModel(
 
     /** Marca uma etapa do preparo livre (despejo, mexer, virar, prensar, diluir). */
     fun mark(kind: StepKind) {
-        val now = elapsedSeconds
-        _state.update { s ->
-            val last = s.marks.lastOrNull()
-            if (last != null && last.startSeconds == now && last.kind == kind) s else s.copy(marks = s.marks + Pour(now, 0.0, kind))
-        }
+        timer.mark { Pour(it, 0.0, kind) }
+        syncMarks()
     }
 
-    fun undoLastPour() = _state.update { s ->
-        if (s.marks.size <= 1) s else s.copy(marks = s.marks.dropLast(1))
+    fun undoLastPour() {
+        timer.undoMark()
+        syncMarks()
     }
+
+    private fun syncMarks() {
+        val session = timer.session.value ?: return
+        if (session.startedAt == sessionId) _state.update { it.copy(marks = session.marks) }
+    }
+
+    /** "Segurar 10 s": atrasa o que ainda não começou. */
+    fun hold() = timer.hold()
+    fun undoHold() = timer.undoHold()
 
     /** Para o timer e abre o formulário para completar e salvar o preparo. */
     fun finish() {
+        timer.stop()
+        timer.session.value?.takeIf { it.startedAt == sessionId }?.let(::review)
+    }
+
+    private var reviewing: Long? = null
+
+    private fun review(session: BrewSession) {
+        // O botão e a notificação podem terminar o mesmo preparo.
+        if (reviewing == session.startedAt) return
+        reviewing = session.startedAt
         tickJob?.cancel()
-        _elapsedMs.value = SystemClock.elapsedRealtime() - startedAt
-        val total = elapsedSeconds
-        val shot = _elapsedMs.value / 1000.0
+        val ms = session.stoppedMs ?: timer.elapsedMs()
+        _elapsedMs.value = ms
+        val total = (ms / 1000).toInt()
+        val shot = ms / 1000.0
         viewModelScope.launch {
+            _state.update { it.copy(marks = session.marks, steps = session.steps) }
             val s = _state.value
             val recipe = s.recipe
             val method = s.currentMethod
@@ -229,7 +315,7 @@ class BrewViewModel(
                     grinder = recipe.grinder,
                     grindSetting = recipe.grindSetting,
                     doseText = recipe.doseGrams?.let(::formatNumber).orEmpty(),
-                    pours = recipe.pours.map(PourInput::from).ifEmpty { listOf(PourInput("0:00", "")) },
+                    pours = session.steps.map(PourInput::from).ifEmpty { listOf(PourInput("0:00", "")) },
                     waterTempText = recipe.waterTempC?.toString().orEmpty(),
                     timeText = formatDuration(total),
                     inverted = recipe.inverted,
@@ -270,13 +356,26 @@ class BrewViewModel(
                 )
             }
             val todayShots = if (method.isEspresso) repo.brewsSince(startOfToday(), method) else emptyList()
-            _state.update { it.copy(phase = BrewPhase.REVIEW, totalSeconds = total, shotSeconds = shot, form = form, todayShots = todayShots) }
+            _state.update {
+                it.copy(
+                    phase = BrewPhase.REVIEW,
+                    totalSeconds = total,
+                    shotSeconds = shot,
+                    form = form,
+                    todayShots = todayShots,
+                    reviewStep = if (it.isGuided || method.isEspresso) ReviewStep.SAVE else ReviewStep.SCALE,
+                    scaleTexts = form.pours.filter { p -> p.kind.addsWater }.map { "" },
+                )
+            }
         }
     }
 
     /** Volta ao início, descartando o preparo atual. */
     fun reset() {
         tickJob?.cancel()
+        sessionId?.let(timer::clear)
+        sessionId = null
+        reviewing = null
         _elapsedMs.value = 0
         _state.update {
             it.copy(
@@ -291,6 +390,11 @@ class BrewViewModel(
                 savedBrewId = null,
                 liked = "",
                 change = "",
+                steps = emptyList(),
+                targetSeconds = null,
+                holds = 0,
+                reviewStep = ReviewStep.SAVE,
+                scaleTexts = emptyList(),
             )
         }
         // O lembrete pode ter mudado com o preparo que acabou de ser salvo.
@@ -306,6 +410,35 @@ class BrewViewModel(
         }
         s.copy(form = form, errors = emptyList(), selectedBeanId = beanId)
     }
+
+    /** O que a balança marcava no fim do despejo [index] (contando só as etapas com água). */
+    fun setScale(index: Int, text: String) = _state.update { s ->
+        val texts = s.scaleTexts.toMutableList().also { it[index] = text }
+        val grams = gramsFromScale(texts.map(::parseDecimal))
+        var water = 0
+        val pours = s.form.pours.map { p ->
+            if (p.kind.addsWater) p.copy(gramsText = grams[water++]?.let(::formatNumber).orEmpty()) else p
+        }
+        s.copy(scaleTexts = texts, form = s.form.copy(pours = pours), errors = emptyList())
+    }
+
+    /** Alterna entre copiar a balança e digitar cada despejo, sem perder o que já foi digitado. */
+    fun setByScale(value: Boolean) = _state.update { s ->
+        val grams = s.form.pours.filter { it.kind.addsWater }.map { parseDecimal(it.gramsText) }
+        s.copy(
+            byScale = value,
+            scaleTexts = if (value) scaleFromGrams(grams).map { it?.let(::formatNumber).orEmpty() } else s.scaleTexts,
+            errors = emptyList(),
+        )
+    }
+
+    /** Dos números da balança para a nota, se eles estiverem completos. */
+    fun continueToSave() = _state.update { s ->
+        val errors = if (s.byScale) scaleErrors(s.scaleTexts) else s.form.validate(requireName = false)
+        if (errors.isEmpty()) s.copy(reviewStep = ReviewStep.SAVE, errors = emptyList()) else s.copy(errors = errors)
+    }
+
+    fun backToScale() = _state.update { it.copy(reviewStep = ReviewStep.SCALE, errors = emptyList()) }
 
     fun setSaveAsRecipe(value: Boolean) = _state.update { it.copy(saveAsRecipe = value, errors = emptyList()) }
 
@@ -365,6 +498,19 @@ class BrewViewModel(
 
     /** Chamado pela tela depois de navegar para o preparo salvo. */
     fun onSavedHandled() = reset()
+}
+
+/** O que falta (ou está trocado) nos números da balança. */
+fun scaleErrors(texts: List<String>): List<String> {
+    val readings = texts.map(::parseDecimal)
+    return readings.mapIndexedNotNull { i, r ->
+        val previous = readings.getOrNull(i - 1)
+        when {
+            r == null -> "Diga quanto a balança marcava no ${i + 1}º despejo."
+            previous != null && r < previous -> "No ${i + 1}º despejo a balança não pode marcar menos que no anterior."
+            else -> null
+        }
+    }
 }
 
 /** Meia-noite de hoje, no fuso do aparelho. */
